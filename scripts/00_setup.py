@@ -3,18 +3,18 @@
 00_setup.py - prepare the project (step 0).
 
 Run first, from anywhere:
-    python scripts/00_setup.py
-    python scripts/00_setup.py --langs ron eng     # which OCR languages (default)
-    python scripts/00_setup.py --quality fast      # smaller/faster models
-    python scripts/00_setup.py --force             # re-download language files
+    python scripts/00_setup.py                  # Romanian OCR model (default)
+    python scripts/00_setup.py --langs ron eng  # bilingual books
+    python scripts/00_setup.py --quality fast   # smaller/faster models
+    python scripts/00_setup.py --force          # re-download language files
 
 It will:
   1. create the raw/, data/ and tessdata/ folders if missing
-  2. pip-install any missing Python packages
-  3. find the Tesseract program (PATH, Program Files, winget, chocolatey,
-     scoop...) and try to install it with winget on Windows if missing
+  2. pip-install any missing OCR Python packages (kept lean for now)
+  3. find Tesseract (PATH, Program Files, winget, chocolatey, scoop...)
+     and try to install it with winget on Windows if missing
   4. download the OCR language files into the project's tessdata/ folder.
-     Default is the "best" (most accurate) models; no admin rights needed.
+     Default is the "best" Romanian model; no admin rights needed.
 
 Re-run it any time; everything already in place is skipped.
 """
@@ -24,13 +24,13 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-# import-name -> pip-name
+# import-name -> pip-name (keep lean: GUI & TTS packages belong to later steps)
 PY_PACKAGES = {
     "pymupdf": "PyMuPDF",
     "pytesseract": "pytesseract",
@@ -71,7 +71,7 @@ def load_common():
 
 def ensure_folders():
     for folder in (bp.RAW, bp.DATA, bp.TESSDATA):
-        folder.mkdir(exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
     print(f"raw/      -> put your scanned PDFs here   ({bp.RAW})")
     print(f"data/     -> step outputs land here        ({bp.DATA})")
     print(f"tessdata/ -> OCR language files            ({bp.TESSDATA})")
@@ -105,15 +105,31 @@ def download(url, dest, tries=3):
     last = None
     for attempt in range(1, tries + 1):
         tmp = dest.with_suffix(".part")
+        t0 = time.time()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-                shutil.copyfileobj(r, f)
+                total = int(r.headers.get("Content-Length") or 0)
+                got = 0
+                while True:
+                    chunk = r.read(128 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    got += len(chunk)
+                    if total:
+                        pct = got * 100 // total
+                        print(f"\r  {got / 1_048_576:5.1f} / {total / 1_048_576:.1f} MB ({pct:3d}%)",
+                              end="", flush=True)
+                    else:
+                        print(f"\r  {got / 1_048_576:5.1f} MB", end="", flush=True)
+            print(f"  ({time.time() - t0:.1f}s)")
             if tmp.stat().st_size < 500_000:
                 raise ValueError("downloaded file is suspiciously small")
             tmp.replace(dest)
             return None
         except Exception as e:
+            print()
             last = e
             tmp.unlink(missing_ok=True)
             print(f"  attempt {attempt}/{tries} failed: {e}")
@@ -141,8 +157,8 @@ def ensure_languages(langs, quality, force):
 
 def main():
     ap = argparse.ArgumentParser(description="step 0: project setup")
-    ap.add_argument("--langs", nargs="+", default=["ron", "eng"],
-                    help="OCR languages to download (default: ron eng)")
+    ap.add_argument("--langs", nargs="+", default=["ron"],
+                    help="OCR languages to download (default: ron; add eng if needed)")
     ap.add_argument("--quality", choices=["best", "fast"], default="best")
     ap.add_argument("--force", action="store_true",
                     help="re-download language files")
@@ -160,10 +176,12 @@ def main():
             step("4. OCR language data")
             ok = ensure_languages(args.langs, args.quality, args.force)
             bp.configure_tesseract()
-            missing = bp.missing_langs("+".join(args.langs))
+            # Verify specifically inside project tessdata/, not a fallback system folder
+            missing = [l for l in args.langs
+                       if not (bp.TESSDATA / f"{l}.traineddata").exists()]
             if missing:
                 ok = False
-                print(f"still missing: {', '.join(missing)}")
+                print(f"still missing in tessdata/: {', '.join(missing)}")
         else:
             ok = False
     else:
