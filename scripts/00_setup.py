@@ -15,6 +15,7 @@ It will:
      and try to install it with winget on Windows if missing
   4. download the OCR language files into the project's tessdata/ folder.
      Default is the "best" Romanian model; no admin rights needed.
+  5. (optional) install locro and keep a copy of Chrome's Screen AI OCR
 
 Re-run it any time; everything already in place is skipped.
 """
@@ -40,6 +41,10 @@ PY_PACKAGES = {
 }
 
 LANG_URL = "https://github.com/tesseract-ocr/tessdata_{quality}/raw/main/{lang}.traineddata"
+
+# optional, unofficial wrapper for Chrome's OCR; pinned to a version we checked
+LOCRO_URL = ("https://github.com/sergiocorreia/clv-locro/archive/"
+             "9eaaa395d13b656a96874c973583690afa86da13.zip")
 
 bp = None   # bp_common, imported only AFTER the packages are installed
 
@@ -99,6 +104,32 @@ def ensure_tesseract():
     print("  Ubuntu:  sudo apt install tesseract-ocr")
     print("  macOS:   brew install tesseract")
     return False
+
+
+def ensure_chrome_ocr():
+    """Optional: a failure here is fine, step 1 falls back to Tesseract."""
+    if sys.version_info < (3, 12):
+        print("skipped: needs Python 3.12 or newer")
+        return
+    if importlib.util.find_spec("locro") is None:
+        r = subprocess.run([sys.executable, "-m", "pip", "install",
+                            "--disable-pip-version-check", LOCRO_URL])
+        if r.returncode != 0:
+            print("could not install locro - Tesseract will be used")
+            return
+        importlib.invalidate_caches()
+    else:
+        print("locro already installed")
+    try:
+        from locro._download import copy_from_chrome, find_local_model_dir
+        saved = find_local_model_dir()
+        if saved is None:
+            saved = copy_from_chrome(None)     # our own copy, no downloading
+        print(f"Screen AI copy saved in: {saved}")
+    except Exception as e:
+        print(f"could not copy Screen AI: {e}")
+        print("open Chrome, go to chrome://components, find Screen AI,")
+        print("click 'Check for update', then run this script again.")
 
 
 def download(url, dest, tries=3):
@@ -187,6 +218,12 @@ def main():
     else:
         ok = False
 
+    if bp is not None:
+        step("5. Chrome OCR (optional)")
+        ensure_chrome_ocr()
+    
+    subprocess.run([sys.executable, "-m", "pip", "install", "wordfreq"])
+   
     step("setup finished" if ok else "setup finished WITH PROBLEMS (see above)")
     if ok:
         print("next: put a scanned PDF in raw/, then run  python scripts/01_ocr.py")

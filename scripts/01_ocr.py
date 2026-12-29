@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-01_ocr.py - OCR every PDF found in raw/ (step 1).
+01_ocr.py - get the text of every PDF in raw/ (step 1).
+
+Pages that already have selectable text are copied as they are; only pages
+without usable text are OCR'd.
 
     python scripts/01_ocr.py                      # all PDFs in raw/
     python scripts/01_ocr.py one.pdf              # just raw/one.pdf
@@ -11,11 +14,11 @@
     python scripts/01_ocr.py --save-every 10      # checkpoint pages.json frequency
     python scripts/01_ocr.py --redo-pages 12,15   # re-OCR just specific pages
     python scripts/01_ocr.py --redo               # wipe old output, start over
+    python scripts/01_ocr.py --force-ocr          # ignore existing selectable text
 
-For raw/mybook.pdf it writes ONLY two files inside data/01_mybook/:
+For raw/mybook.pdf it writes ONE file inside data/01_mybook/:
     pages.json     settings + all pages (line text, coords, conf, blur, status).
                    Saved atomically every N pages and always on pause/Ctrl+C.
-    book.txt       full plain text with ===== [page] ===== markers.
 
 No screenshots, no individual JSON files, no meta.json, no searchable.pdf.
 Press Ctrl+C once to pause cleanly (finishes the active page, saves, exits).
@@ -35,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pymupdf
 import bp_common as bp
 
-SETTINGS_KEYS = ("dpi", "lang", "double_pages", "deskew")
+SETTINGS_KEYS = ("dpi", "lang", "double_pages", "deskew", "force_ocr", "engine")
 
 
 def load_or_init_book(pages_json, settings, redo):
@@ -64,19 +67,21 @@ def load_or_init_book(pages_json, settings, redo):
 
 
 def save_outputs(outdir, book):
-    """Atomically write the single pages.json and book.txt."""
+    """Atomically write pages.json."""
     records = book["pages"]
     order = sorted(records, key=bp.pid_sort_key)
     ordered_book = {k: book[k] for k in ("pdf", *SETTINGS_KEYS)}
     ordered_book["pages"] = {pid: records[pid] for pid in order}
     bp.write_json_atomic(outdir / "pages.json", ordered_book, indent=1)
 
+    #======== temporary: book.txt, only for reading the text ========
     chunks = []
     for pid in order:
         chunks.append(f"\n\n===== [{pid}] =====\n")
         for line in records[pid]["lines"]:
             chunks.append(line["text"] + "\n")
     bp.write_text_atomic(outdir / "book.txt", "".join(chunks))
+    #======== end temporary =========================================
 
 
 def _report_page(r, total, on_progress=None):
@@ -85,6 +90,14 @@ def _report_page(r, total, on_progress=None):
         tag = f"  <-- REVIEW ({r['low_conf_lines']} low-conf lines)"
     elif r["status"] == "blank":
         tag = "  (blank)"
+    if r.get("source") == "text":
+        print(f"[{r['pid']}/{total}] existing text, lines={len(r['lines'])}",
+              flush=True)
+        if on_progress:
+            on_progress({"type": "page", "record": r, "total": total})
+        return
+    if r.get("why_ocr"):
+        print(f"[{r['pid']}/{total}] using OCR because: {r['why_ocr']}", flush=True)
     msg = (f"[{r['pid']}/{total}] blur={r['blur']:7.0f} "
            f"conf={r['conf']:5.1f} min={r['min_conf']:5.1f} "
            f"skew={r['skew']:+5.2f} lines={len(r['lines'])}{tag}")
@@ -100,6 +113,8 @@ def ocr_pdf(
     dpi=300,
     double_pages=False,
     deskew=True,
+    force_ocr=False,
+    engine="auto",
     pages_spec=None,
     jobs=1,
     save_every=10,
@@ -113,16 +128,23 @@ def ocr_pdf(
     """Core OCR routine. Callable from CLI or a future GUI (Tkinter/CustomTkinter/PySide6).
 
     Setting stop_event cooperatively pauses after the currently active page(s)
-    finish, saves pages.json + book.txt cleanly, and returns False.
+    finish, saves pages.json cleanly, and returns False.
     """
     pdf_path = Path(pdf_path)
     outdir = bp.DATA / f"01_{pdf_path.stem}"
+    if engine == "auto":
+        engine = "chrome" if bp.chrome_available() else "tesseract"
+    if engine == "chrome":
+        jobs = 1            # one copy of the models is enough
+    print(f"OCR engine: {engine}")
     settings = {
         "pdf": pdf_path.name,
         "dpi": dpi,
         "lang": lang,
         "double_pages": double_pages,
         "deskew": deskew,
+        "force_ocr": force_ocr,
+        "engine": engine,
     }
     book = load_or_init_book(outdir / "pages.json", settings, redo)
     if book is None:
@@ -154,6 +176,8 @@ def ocr_pdf(
             "lang": lang,
             "double": double_pages,
             "deskew": deskew,
+            "force_ocr": force_ocr,
+            "engine": engine,
             "blur_threshold": blur_threshold,
             "conf_threshold": conf_threshold,
             "single_thread": jobs > 1,
@@ -239,11 +263,11 @@ def ocr_pdf(
     blanks = [pid for pid in order if book["pages"][pid]["status"] == "blank"]
 
     if paused:
-        print(f"\npaused cleanly - saved {len(order)} page(s) to pages.json + book.txt")
+        print(f"\npaused cleanly - saved {len(order)} page(s) to pages.json")
         print("re-run the same command to resume right where you left off.")
         return False
 
-    print(f"wrote pages.json + book.txt ({len(order)} page(s), {len(blanks)} blank)")
+    print(f"wrote pages.json ({len(order)} page(s), {len(blanks)} blank)")
     if review:
         print(f"{len(review)} page(s) flagged for review: {', '.join(review)}")
     if failed:
@@ -268,6 +292,10 @@ def main():
                     help="checkpoint pages.json every N finished pages (default: 10)")
     ap.add_argument("--no-deskew", action="store_true",
                     help="don't straighten tilted pages")
+    ap.add_argument("--force-ocr", action="store_true",
+                    help="OCR every page, even if it has selectable text")
+    ap.add_argument("--engine", choices=["auto", "chrome", "tesseract"],
+                    default="auto", help="auto = Chrome OCR if it is set up")
     ap.add_argument("--redo-pages", default=None,
                     help="re-OCR only specific source pages, e.g. 12,15-17")
     ap.add_argument("--redo", action="store_true",
@@ -278,14 +306,20 @@ def main():
     args = ap.parse_args()
 
     exe = bp.configure_tesseract()
+    problem = None
     if not exe:
-        print("Tesseract not found. Run: python scripts/00_setup.py")
-        return 1
-    missing = bp.missing_langs(args.lang)
-    if missing:
-        print(f"Language file(s) missing for tesseract: {', '.join(missing)}\n"
-              f"Run: python scripts/00_setup.py --langs {' '.join(missing)}")
-        return 1
+        problem = "Tesseract not found. Run: python scripts/00_setup.py"
+    elif bp.missing_langs(args.lang):
+        missing = bp.missing_langs(args.lang)
+        problem = (f"Language file(s) missing: {', '.join(missing)}. "
+                   f"Run: python scripts/00_setup.py --langs {' '.join(missing)}")
+    uses_chrome = args.engine == "chrome" or (
+        args.engine == "auto" and bp.chrome_available())
+    if problem and not uses_chrome:
+        print(problem)
+        if args.force_ocr:
+            return 1
+        print("continuing: pages with selectable text will still work")
 
     jobs = args.jobs or max(1, min(4, (os.cpu_count() or 2) // 2))
 
@@ -317,8 +351,7 @@ def main():
 
     signal.signal(signal.SIGINT, on_sigint)
 
-    print(f"tesseract: {bp.tesseract_version()} | models: {bp.active_tessdata()} "
-          f"| parallel pages: {jobs}")
+    print(f"tesseract: {bp.tesseract_version()} | parallel pages: {jobs}")
     ok = True
     for pdf_path in targets:
         if stop_event.is_set():
@@ -329,6 +362,8 @@ def main():
             dpi=args.dpi,
             double_pages=args.double_pages,
             deskew=not args.no_deskew,
+            force_ocr=args.force_ocr,
+            engine=args.engine,
             pages_spec=args.pages,
             jobs=jobs,
             save_every=max(1, args.save_every),
@@ -339,9 +374,9 @@ def main():
             stop_event=stop_event,
         ) and ok
     if ok:
-        print("\nnext step: run your local LLM cleanup step on pages.json")
+        print("\nnext step: python scripts/02_paragraphs.py")
     return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    bp.run_script(main)

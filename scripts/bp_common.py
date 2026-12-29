@@ -4,15 +4,18 @@ Nothing here runs on its own; 00_setup.py, 01_ocr.py, ... import from here.
 
 Project layout:
     raw/        scanned PDFs you want to convert
-    data/       output of every step (01_<book>/pages.json + book.txt)
+    data/       output of every step (01_<book>/pages.json)
     tessdata/   OCR language files downloaded by 00_setup.py (no admin needed)
     scripts/    these files
 """
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+import traceback
 import unicodedata
 from pathlib import Path
 
@@ -351,6 +354,318 @@ def ocr_image(img, lang, dpi=300):
 
 
 # ====================================================================
+# existing text layer (born-digital PDFs, or scans that were already OCR'd)
+# ====================================================================
+def group_words(words):
+    """(left, top, right, bottom, text, conf) words -> lines, top to bottom."""
+    # Tall words set up the rows; dashes and small words ("a", "pe") have tiny
+    # boxes, so they join whichever row they overlap most.
+    rows = []       # [top, bottom, words]
+    for w in sorted(words, key=lambda w: w[1] - w[3]):
+        best, share = None, 0.5
+        for row in rows:
+            overlap = min(w[3], row[1]) - max(w[1], row[0])
+            part = overlap / max(min(w[3] - w[1], row[1] - row[0]), 1)
+            if part > share:
+                best, share = row, part
+        if best:
+            best[2].append(w)
+        else:
+            rows.append([w[1], w[3], [w]])
+    rows = [r[2] for r in sorted(rows, key=lambda r: r[0] + r[1])]
+
+    out = []
+    for row in rows:
+        row.sort()
+        out.append({
+            "text": " ".join(w[4] for w in row),
+            "left": round(min(w[0] for w in row)),
+            "top": round(float(np.median([w[1] for w in row]))),
+            "right": round(max(w[2] for w in row)),
+            "bottom": round(float(np.median([w[3] for w in row]))),
+            "conf": round(sum(w[5] for w in row) / len(row), 1), "block": 0, "par": 0,
+        })
+    return out
+
+
+# ====================================================================
+# Chrome's on-device OCR ("Screen AI"), through the third-party 'locro'
+# ====================================================================
+_chrome = None
+
+
+def chrome_available():
+    try:
+        from locro._dll import find_screen_ai_dir
+        find_screen_ai_dir()
+        return True
+    except Exception:
+        return False
+
+
+def is_slanted(words):
+    """True if a line climbs or falls by more than a word's height."""
+    big = [w for w in words if len(w[4]) > 2]
+    if len(big) < 2:
+        return False
+    first, last = min(big), max(big)
+    rise = abs((first[1] + first[3]) - (last[1] + last[3])) / 2
+    run = (last[0] + last[2] - first[0] - first[2]) / 2
+    height = min(first[3] - first[1], last[3] - last[1])
+    return rise > 0.8 * height and rise > 0.08 * run
+
+
+def fit_for_engine(img, limit):
+    """Shrink an oversized gray page: trim white margins first, then scale.
+
+    Returns (image, scale, x0, y0); page position = image position / scale + x0/y0.
+    Pages already within the limit are returned untouched.
+    """
+    h, w = img.shape[:2]
+    if max(h, w) <= limit:
+        return img, 1.0, 0, 0
+    ink = cv2.medianBlur(img, 3) < 160          # ignore single specks
+    rows = np.flatnonzero(ink.sum(axis=1) > 2)
+    cols = np.flatnonzero(ink.sum(axis=0) > 2)
+    x0 = y0 = 0
+    if rows.size and cols.size:
+        pad = 40
+        y0, x0 = max(int(rows[0]) - pad, 0), max(int(cols[0]) - pad, 0)
+        img = img[y0:int(rows[-1]) + pad, x0:int(cols[-1]) + pad]
+    h, w = img.shape[:2]
+    scale = min(1.0, limit / max(h, w))
+    if scale < 1.0:
+        img = cv2.resize(img, (int(w * scale), int(h * scale)),
+                         interpolation=cv2.INTER_AREA)
+    return img, scale, x0, y0
+
+
+def original_scan(doc, page):
+    """The page's stored scan, if the page is exactly one full-page image."""
+    images = page.get_images(full=True)
+    if len(images) != 1 or page.rotation:
+        return None
+    rects = page.get_image_rects(images[0][0], transform=True)
+    if len(rects) != 1:
+        return None
+    rect, m = rects[0]
+    covers = all(abs(a - b) < 3 for a, b in zip(rect, page.rect))
+    if not covers or m.a <= 0 or m.d <= 0 or m.b or m.c:   # flipped or turned
+        return None
+    raw = doc.extract_image(images[0][0])["image"]
+    try:
+        return np.array(Image.open(io.BytesIO(raw)).convert("RGB"))
+    except Exception:           # a format Pillow cannot read
+        return None
+
+
+try:
+    from wordfreq import zipf_frequency
+except ImportError:
+    zipf_frequency = None
+
+
+def mixed_alphabets(word):
+    kinds = {unicodedata.name(c, "?").split()[0] for c in word if c.isalpha()}
+    return "LATIN" in kinds and bool(kinds & {"CYRILLIC", "GREEK"})
+
+
+def plain(word):
+    """Letters without punctuation, diacritics or alphabet differences."""
+    word = word.lower().translate(str.maketrans("аеорсхуиіѕј", "aeopcxyuisj"))
+    word = unicodedata.normalize("NFD", word)
+    return "".join(c for c in word if c.isalnum())
+
+
+def word_score(text, votes, lang):
+    core = "".join(c for c in text if c.isalpha() or c == "-").lower()
+    known = zipf_frequency(core, lang) if zipf_frequency and lang and core else 0
+    return (not mixed_alphabets(text), known, votes)
+
+
+def combine_passes(base, others, lang):
+    """Vote word by word between several readings of the same page.
+
+    Words are (left, top, right, bottom, text, conf). The first reading keeps
+    the positions. A word is replaced only by a reading of the same letters
+    (diacritics, alphabet, punctuation), or if the first one is an unknown word.
+    Dashes that only another reading saw are added. Returns (words, changes).
+    """
+    def inside(w, box):
+        x, y = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+        return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+    out, changes = [], []
+    for w in base:
+        readings = [w[4]]
+        for words in others:
+            hits = [o for o in words if inside(o, w) and inside(w, o)]
+            if len(hits) == 1:
+                readings.append(hits[0][4])
+        best = w[4]
+        for cand in set(readings):
+            new = word_score(cand, readings.count(cand), lang)
+            old = word_score(best, readings.count(best), lang)
+            same = plain(cand) == plain(w[4])
+            unknown = word_score(w[4], 0, lang)[1] == 0 and new[1] > 3
+            if (same or unknown) and new > old:
+                best = cand
+        if best != w[4]:
+            changes.append(f"{w[4]} -> {best}")
+        out.append(w[:4] + (best,) + w[5:])
+    for words in others:
+        for o in words:
+            if o[4] in ("-", "–", "—") and not any(
+                    min(o[2], w[2]) > max(o[0], w[0]) and
+                    min(o[3], w[3]) > max(o[1], w[1]) for w in out):
+                out.append(o)
+                changes.append("added a dash")
+    return out, changes
+
+
+def chrome_read(img, trim):
+    """One OCR pass: (words, slanted_lines) in the pixels of img."""
+    global _chrome
+    if _chrome is None:
+        from locro import ScreenAI
+        _chrome = ScreenAI()
+    if trim:
+        small, fit, x0, y0 = fit_for_engine(img, _chrome.max_image_dimension)
+    else:                       # the wrapper shrinks it if needed
+        small, fit, x0, y0 = img, 1.0, 0, 0
+    page = _chrome.ocr_pil_image(Image.fromarray(small))
+    scale = small.shape[1] / page.width / fit
+    words, slanted = [], []
+    for block in page.blocks:
+        for line in block.lines:
+            found = []
+            for w in line.words:
+                box, text = w.bounding_box, normalize_text(w.text).strip()
+                if box is None or not text:
+                    continue
+                conf = 100.0 if w.confidence is None else w.confidence
+                if conf <= 1.0:
+                    conf *= 100
+                found.append((box.x * scale + x0, box.y * scale + y0,
+                              (box.x + box.width) * scale + x0,
+                              (box.y + box.height) * scale + y0, text, conf))
+            if is_slanted(found):
+                slanted.append(found)
+            else:
+                words += found
+    return words, slanted
+
+
+def chrome_ocr_image(img, trim=True, extra=(), lang=None, changes=None):
+    """Like ocr_image(): (lines, mean_conf, min_line_conf)."""
+    words, slanted = chrome_read(img, trim)
+    others = []
+    for other, other_trim in extra:     # same page, prepared differently
+        w2, s2 = chrome_read(other, other_trim)
+        fx = img.shape[1] / other.shape[1]
+        fy = img.shape[0] / other.shape[0]
+        others.append([(w[0] * fx, w[1] * fy, w[2] * fx, w[3] * fy) + w[4:]
+                       for w in w2 + [x for line in s2 for x in line]])
+    if others:
+        words, found = combine_passes(words, others, lang)
+        if changes is not None:
+            changes.extend(found)
+    lines = group_words(words)
+    for found in slanted:
+        lines.append({
+            "text": " ".join(w[4] for w in found),
+            "left": round(min(w[0] for w in found)),
+            "top": round(min(w[1] for w in found)),
+            "right": round(max(w[2] for w in found)),
+            "bottom": round(max(w[3] for w in found)),
+            "conf": round(sum(w[5] for w in found) / len(found), 1),
+            "block": 0, "par": 0})
+        words += found
+    lines.sort(key=lambda l: l["top"] + l["bottom"])
+    if not lines:
+        return [], 0.0, 0.0
+    return (lines, sum(w[5] for w in words) / len(words),
+            min(l["conf"] for l in lines))
+
+
+def text_layer_lines(page, dpi):
+    """Selectable text as lines like ocr_image()'s, or a string saying why not."""
+    scale = dpi / 72.0
+    words = []
+    for x0, y0, x1, y1, text, *_ in page.get_text("words"):
+        if text.endswith("\u00ad"):        # soft hyphen marking a line break
+            text = text[:-1] + "-"
+        text = normalize_text(text).strip()
+        if not text:
+            continue
+        r = pymupdf.Rect(x0, y0, x1, y1) * page.rotation_matrix
+        words.append((r.x0 * scale, r.y0 * scale, r.x1 * scale, r.y1 * scale, text))
+
+    # sanity check: enough text, mostly real characters
+    joined = "".join(w[4] for w in words)
+    if len(joined) < 3:
+        return "no selectable text in the file"
+    bad = sum(c == "\ufffd" or not c.isprintable() for c in joined)
+    letters = sum(c.isalnum() for c in joined)
+    if bad > 0.02 * len(joined) or letters < 0.4 * len(joined):
+        return f"selectable text is garbled: {joined[:40]!r}"
+
+    return group_words([w + (100.0,) for w in words])
+
+
+def text_layer_records(page, job):
+    """Page record(s) from the text layer, or the reason the page needs OCR."""
+    lines = text_layer_lines(page, job["dpi"])
+    if isinstance(lines, str):
+        return lines
+    scale = job["dpi"] / 72.0
+    width = round(page.rect.width * scale)
+    height = round(page.rect.height * scale)
+    if job["double"]:
+        x = find_gutter(render_page(page, 100)) * job["dpi"] / 100
+        parts = [(x, [l for l in lines if l["left"] < x]),
+                 (width - x, [l for l in lines if l["left"] >= x])]
+        # a line reaching across the gutter cannot be split reliably
+        if any(l["right"] > x + 0.03 * width for l in parts[0][1]):
+            return "a text line crosses the middle of a double page"
+        for l in parts[1][1]:
+            l["left"] -= round(x)
+            l["right"] -= round(x)
+    else:
+        parts = [(width, lines)]
+    return [{
+        "pid": pid, "source_page": job["pno"], "source": "text",
+        "width": round(w), "height": height, "blur": 0.0, "conf": 100.0,
+        "min_conf": 100.0, "low_conf_lines": 0, "skew": 0.0,
+        "status": "ok" if part else "blank", "lines": part,
+    } for pid, (w, part) in zip(part_ids(job["pno"], job["double"]), parts)]
+
+
+# ====================================================================
+# keep a double-clicked window open
+# ====================================================================
+def run_script(main):
+    """Run a step, say how it ended, and wait for Enter before closing."""
+    code = 1
+    try:
+        code = main() or 0
+    except KeyboardInterrupt:
+        print("\nstopped.")
+    except SystemExit as e:          # argparse --help or bad arguments
+        code = e.code
+    except Exception:
+        traceback.print_exc()
+    print("\n=== DONE ===" if code == 0 else
+          "\n=== FINISHED WITH PROBLEMS (see above) ===")
+    if sys.stdin and sys.stdin.isatty():
+        try:
+            input("Press Enter to close...")
+        except (EOFError, KeyboardInterrupt):
+            pass
+    sys.exit(code)
+
+
+# ====================================================================
 # page helpers & atomic output
 # ====================================================================
 def pid_sort_key(pid):
@@ -408,14 +723,41 @@ def ocr_source_page(job):
             os.environ.setdefault("OMP_THREAD_LIMIT", "1")
         configure_tesseract()
         doc = _open_pdf(job["pdf"])
+        why = "--force-ocr"
+        if not job.get("force_ocr"):
+            found = text_layer_records(doc[pno - 1], job)
+            if not isinstance(found, str):
+                return {"pno": pno, "records": found}
+            why = found
         img = render_page(doc[pno - 1], job["dpi"])
         subs = list(split_double(img)) if job["double"] else [img]
 
         records = []
         for pid, sub in zip(part_ids(pno, job["double"]), subs):
-            skew = estimate_skew(sub) if job["deskew"] else 0.0
-            sub = rotate_page(sub, skew)
-            lines, conf, min_conf = ocr_image(sub, job["lang"], job["dpi"])
+            if job.get("engine") == "chrome":   # copes with slant by itself
+                skew = 0.0
+                extra, changes = [], []
+                if not job["double"]:
+                    page = doc[pno - 1]
+                    for dpi in (150, 250):
+                        pix = page.get_pixmap(dpi=dpi, alpha=False,
+                                              colorspace=pymupdf.csRGB)
+                        extra.append((np.array(Image.frombytes(
+                            "RGB", (pix.width, pix.height), pix.samples)), False))
+                    scan = original_scan(doc, page)
+                    if scan is not None:
+                        extra.append((scan, False))
+                lang = {"ron": "ro", "eng": "en", "dan": "da", "deu": "de",
+                        "fra": "fr"}.get(job["lang"].split("+")[0])
+                lines, conf, min_conf = chrome_ocr_image(
+                    sub, extra=extra, lang=lang, changes=changes)
+                if changes:
+                    print(f"  page {pno}: passes disagreed, chose: "
+                          + ", ".join(changes), flush=True)
+            else:
+                skew = estimate_skew(sub) if job["deskew"] else 0.0
+                sub = rotate_page(sub, skew)
+                lines, conf, min_conf = ocr_image(sub, job["lang"], job["dpi"])
             blur = blur_score(sub, lines)
             low_conf_lines = sum(1 for ln in lines if ln["conf"] < job["conf_threshold"])
 
@@ -430,6 +772,8 @@ def ocr_source_page(job):
             records.append({
                 "pid": pid,
                 "source_page": pno,
+                "source": "ocr",
+                "why_ocr": why,
                 "width": w,
                 "height": h,
                 "blur": round(blur, 1),
